@@ -101,7 +101,7 @@ jobs:
           git --version
           gpg --version | head -n 1
           rc=0
-          for t in tests/gitlink_test.sh tests/main_ref_test.sh tests/dry_run_test.sh tests/locale_test.sh tests/card_editor_test.sh; do
+          for t in tests/gitlink_test.sh tests/main_ref_test.sh tests/dry_run_test.sh tests/locale_test.sh tests/pq_allowlist_test.sh tests/card_editor_test.sh; do
             bash "$t" || rc=1
           done
           exit "$rc"
@@ -118,7 +118,7 @@ jobs:
             git --version
             gpg --version | head -n 1
             rc=0
-            for t in tests/gitlink_test.sh tests/main_ref_test.sh tests/dry_run_test.sh tests/locale_test.sh tests/card_editor_test.sh; do
+            for t in tests/gitlink_test.sh tests/main_ref_test.sh tests/dry_run_test.sh tests/locale_test.sh tests/pq_allowlist_test.sh tests/card_editor_test.sh; do
               bash "$t" || rc=1
             done
             exit "$rc"'
