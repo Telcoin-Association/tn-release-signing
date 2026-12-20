@@ -9,7 +9,8 @@
 #   gitconfig       the only git configuration the fixture reads (GIT_CONFIG_GLOBAL, no
 #                   system file), so the caller's signing and hook settings stay out
 #   signing-work/   the signing repository: release.sh, README.md and examples/ of this
-#                   checkout, keys/alice.asc and a KEYS.md that requires one signature
+#                   checkout, keys/alice.asc and a KEYS.md that requires one signature and no
+#                   post-quantum signature
 #   signing.git     its bare copy, the submodule's origin
 #   consumer-work/  a cargo package with signing.git as a submodule at release/, CONF as its
 #                   release.conf (default: fx_conf's, with KEYS_PATH=release/keys and
@@ -90,10 +91,36 @@ fx_key() {
 
 fx_fpr() { cat "$FX/fpr-$1"; }
 
-# fx_keys_md FILE N: a KEYS.md whose threshold line, in the form release.sh reads, requires N
-# signatures.
+# fx_keys_md FILE N [PQN]: a KEYS.md whose two threshold lines, in the form release.sh reads,
+# require N signatures and PQN (default 0) post-quantum signatures.
 fx_keys_md() {
-    printf '# Maintainer release keys\n\n## Threshold\n\nSignatures required: %s.\n' "$2" >"$1"
+    printf '# Maintainer release keys\n\n## Threshold\n\nSignatures required: %s.\n\nPQ signatures required: %s.\n' \
+        "$2" "${3:-0}" >"$1"
+}
+
+# fx_pq_key DIR HANDLE [SIGNER] [VARIANT]: DIR/HANDLE.pq.pem, a copy of the static
+# SLH-DSA-SHA2-128s public key tests/pq-fixture.pub (CI's OpenSSL 3.0 cannot generate one), and
+# DIR/HANDLE.pq.pem.asc, the armored detached signature over it by SIGNER's key (default
+# HANDLE; fx_key made it). VARIANT changes one base64 character of the key line after signing:
+# "tampered" changes a key byte after the 18-byte DER prefix, so the structure holds and the
+# signature does not verify; "prefix" changes a byte inside the prefix, so the file is not an
+# SLH-DSA-SHA2-128s key. The default "good" changes nothing.
+fx_pq_key() {
+    local dir=$1 handle=$2 signer=${3:-$2} variant=${4:-good} pem pos
+    pem=$dir/$handle.pq.pem
+    case "$variant" in
+        good) pos=0 ;;
+        tampered) pos=29 ;;
+        prefix) pos=5 ;;
+        *) printf 'mkfixture: unknown .pq.pem variant %s\n' "$variant" >&2; return 1 ;;
+    esac
+    cp "$FX_SRC/tests/pq-fixture.pub" "$pem"
+    gpg --batch --yes --armor --detach-sign --local-user "$(fx_fpr "$signer")" \
+        --output "$pem.asc" "$pem"
+    if [ "$pos" != 0 ]; then
+        awk -v pos="$pos" 'NR == 2 { $0 = substr($0, 1, pos - 1) "Z" substr($0, pos + 1) } { print }' \
+            "$FX_SRC/tests/pq-fixture.pub" >"$pem"
+    fi
 }
 
 # fx_signing_commit BRANCH MESSAGE HANDLE...: puts the keys of HANDLE... into keys/ on BRANCH
