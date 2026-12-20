@@ -44,9 +44,9 @@
 # 3.2, sourced before anything else, and build and publish refuse a copy that differs from
 # main's. It must set PROJECT, DEFAULT_REPO, TAG_RE, TRIPLE, TARBALL_FILES, VERSION_FILE,
 # CHANGELOG_FILE, ANCHOR, MAIN_REF, ARTIFACT_ROOT, MIN_SIGNATURES, KEYS_PATH and
-# SELF_REPO_PATH, may set EXTRA_ASSETS, EXTRA_SCRIPTS and BUILD_IMAGE, and may define the
-# hook functions of the "Hooks" section, which do nothing unless it does (hook_build builds
-# with cargo). examples/release.conf describes every key.
+# SELF_REPO_PATH, may set EXTRA_ASSETS, EXTRA_SCRIPTS, BUILD_IMAGE and MIN_PQ_SIGNATURES,
+# and may define the hook functions of the "Hooks" section, which do nothing unless it does
+# (hook_build builds with cargo). examples/release.conf describes every key.
 #
 # Layouts: a project commits this script (SELF_REPO_PATH names the file, such as
 # etc/release.sh, and KEYS_PATH a directory of the project) or carries this repository as a
@@ -56,14 +56,16 @@
 # from the submodule's object store (fetched from its origin when missing), never from the
 # checked-out files, and build and publish require the submodule checked out at that commit.
 # There, every step that reads the keys from main refuses a KEYS_PATH outside the submodule
-# (exit 2) and a MIN_SIGNATURES below the "Signatures required: N" line of the submodule's
-# KEYS.md at that commit (exit 1): KEYS.md states the threshold for every consumer.
+# (exit 2), a MIN_SIGNATURES below the "Signatures required: N" line of the submodule's
+# KEYS.md at that commit, and a MIN_PQ_SIGNATURES below its "PQ signatures required: N" line
+# (exit 1): KEYS.md states both thresholds for every consumer.
 #
 # Environment (all optional):
 #   RELEASE_REPO                   owner/repo; default DEFAULT_REPO, GITHUB_REPOSITORY in CI
 #   RELEASE_COMMIT                 tag: commit to tag instead of the MAIN_REF tip
 #   RELEASE_GPG_KEY                tag, sign: signing key; default `git config user.signingkey`
 #   RELEASE_SIG_THRESHOLD          maintainer signatures required; never below MIN_SIGNATURES
+#   RELEASE_PQ_SIG_THRESHOLD       post-quantum signatures required; never below MIN_PQ_SIGNATURES
 #   RELEASE_ALLOW_LOCAL_SCRIPTS=1  build, publish: allow this script, release.conf or an
 #                                  EXTRA_SCRIPTS file to differ from main
 #   RELEASE_SUMS_SHA256            sign: the SHA256SUMS sha256 that build printed last; asked for
@@ -75,7 +77,7 @@
 # Dry run, for rehearsals (RELEASE_DRY_RUN=1). The variables below are refused without it.
 # A dry run never calls gh or git push and pushes images only to RELEASE_IMAGE.
 #   RELEASE_IMAGE                  image repository on localhost:PORT/ or 127.0.0.1:PORT/
-#   RELEASE_ALLOWLIST_DIR          directory of *.asc used instead of main's allowlist
+#   RELEASE_ALLOWLIST_DIR          directory of *.asc and *.pq.pem used instead of main's allowlist
 #   RELEASE_MAIN_REF               ref used instead of MAIN_REF; no fetch
 #   RELEASE_ATTESTATION=skip       for hooks: skip the on-chain attestation check
 #   RELEASE_DIR                    directory that stands in for the GitHub draft release
@@ -104,6 +106,12 @@ LIST_RE='^[A-Za-z0-9._ -]*$'
 PATH_LIST_RE='^[A-Za-z0-9._/ -]*$'
 DIGEST_RE='^sha256:[0-9a-f]{64}$'
 HANDLE_FILE_RE='^[A-Za-z0-9-]+\.asc$'
+PQ_FILE_RE='^[A-Za-z0-9-]+\.pq\.pem$'
+PQ_SIG_FILE_RE='^[A-Za-z0-9-]+\.pq\.pem\.asc$'
+# The first 18 bytes of the DER SubjectPublicKeyInfo of an SLH-DSA-SHA2-128s public key:
+# SEQUENCE(48) { SEQUENCE(11) { OID 2.16.840.1.101.3.4.3.20 }, BIT STRING(33, 0 unused bits) },
+# followed by the 32 key bytes, 50 bytes in all.
+PQ_DER_PREFIX=3030300b0609608648016503040314032100
 HEX64_RE='^[0-9a-f]{64}$'
 REPO_RE='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
 LOCAL_HOST_RE='^(localhost|127\.0\.0\.1):[0-9]+$'
@@ -116,10 +124,12 @@ MANIFEST_TYPES='application/vnd.oci.image.index.v1+json, application/vnd.oci.ima
 # tarball (SHA256SUMS lists them, and every step uploads, downloads and checks them; a hook
 # may also set it in hook_parse_extras), EXTRA_SCRIPTS, more repository paths that build and
 # publish require to equal main's copy, and BUILD_IMAGE, the pinned image the default
-# hook_build runs cargo in.
+# hook_build runs cargo in, and MIN_PQ_SIGNATURES, the post-quantum signature threshold (a
+# whole number, 0 allowed; unset means the "PQ signatures required: N" line of KEYS.md in
+# the submodule layout, else 0).
 PROJECT='' DEFAULT_REPO='' TAG_RE='' TRIPLE='' TARBALL_FILES='' VERSION_FILE='' CHANGELOG_FILE=''
 ANCHOR='' MAIN_REF='' ARTIFACT_ROOT='' MIN_SIGNATURES='' KEYS_PATH='' SELF_REPO_PATH=''
-EXTRA_ASSETS='' EXTRA_SCRIPTS='' BUILD_IMAGE=''
+EXTRA_ASSETS='' EXTRA_SCRIPTS='' BUILD_IMAGE='' MIN_PQ_SIGNATURES=''
 ALLOWLIST_PATH=  # load_conf: KEYS_PATH, the allowlist directory load_allowlist reads on main
 CONF=            # load_conf: absolute path of the release.conf it sourced
 MAIN_FETCH=      # load_conf: the refspec that fetches MAIN_REF's branch from origin
@@ -138,6 +148,9 @@ IMAGE=           # init_env: image repository, without tag, for hooks that publi
 THRESHOLD=       # load_conf, init_env
 ALLOW_GNUPGHOME= # load_allowlist: keyring holding only main's allowlisted keys
 ALLOW_LIST=      # load_allowlist: "handle<TAB>primary fingerprint" lines
+PQ_ALLOW_LIST=   # load_pq_allowlist: "handle<TAB>key id<TAB>pem path" lines
+PQ_COUNT=0       # load_pq_allowlist: number of post-quantum keys
+PQ_THRESHOLD=0   # load_conf, init_env, check_keys_threshold: post-quantum signatures required
 COMMIT=          # check_tag: the commit TAG points at
 SIGNER=          # check_tag_signature: handle that signed TAG
 SIGNER_FPR=      # check_tag_signature: primary fingerprint that signed TAG
@@ -308,6 +321,9 @@ load_conf() {
         *[!0-9]*) die 2 "$CONF: MIN_SIGNATURES must be a whole number, got '$MIN_SIGNATURES'" ;;
     esac
     [ "$MIN_SIGNATURES" -ge 1 ] || die 2 "$CONF: MIN_SIGNATURES must be at least 1"
+    case "$MIN_PQ_SIGNATURES" in
+        *[!0-9]*) die 2 "$CONF: MIN_PQ_SIGNATURES must be a whole number, got '$MIN_PQ_SIGNATURES'" ;;
+    esac
     [[ "$PROJECT" =~ $NAME_RE ]] || die 2 "$CONF: PROJECT must be a plain name, got '$PROJECT'"
     [[ "$TRIPLE" =~ $NAME_RE ]] || die 2 "$CONF: TRIPLE must be a plain name, got '$TRIPLE'"
     [[ "$DEFAULT_REPO" =~ $REPO_RE ]] || die 2 "$CONF: DEFAULT_REPO must look like owner/repo, got '$DEFAULT_REPO'"
@@ -337,6 +353,7 @@ load_conf() {
         die 2 "$CONF: SELF_REPO_PATH must be $_conf_name (this script, committed) or ${_conf_name%/*} (the submodule holding it), since release.conf is read from the parent of the script's directory; got '$SELF_REPO_PATH'"
     ALLOWLIST_PATH=$KEYS_PATH
     THRESHOLD=$MIN_SIGNATURES
+    PQ_THRESHOLD=${MIN_PQ_SIGNATURES:-0}
 }
 
 # A relative repository path of plain names: no leading "/", no "." or ".." component.
@@ -384,11 +401,12 @@ require_submodule_checkout() {
     die 2 "submodule layout: $SELF_REPO_PATH is a submodule on $MAIN_REF but is not checked out here; run git submodule update --init $SELF_REPO_PATH"
 }
 
-# KEYS.md at commit $1 of the submodule states the signature threshold, on its one line
-# "Signatures required: N", for every project that records that commit; release.conf may
-# require more, never fewer. Call after submodule_fetch.
+# KEYS.md at commit $1 of the submodule states the signature thresholds, on its one line
+# "Signatures required: N" and its one line "PQ signatures required: N", for every project
+# that records that commit; release.conf may require more, never fewer. An unset
+# MIN_PQ_SIGNATURES takes the PQ line's value. Call after submodule_fetch.
 check_keys_threshold() {
-    local gitlink=$1 sub=$SELF_REPO_PATH text required
+    local gitlink=$1 sub=$SELF_REPO_PATH text required pq_required
     text=$(git -C "$sub" show "$gitlink:KEYS.md" 2>/dev/null) ||
         die 1 "submodule layout: $sub at $gitlink, the commit $MAIN_REF records, has no KEYS.md to read the signature threshold from"
     required=$(printf '%s\n' "$text" | awk '
@@ -398,6 +416,16 @@ check_keys_threshold() {
         die 1 "submodule layout: KEYS.md in $sub at $gitlink, the commit $MAIN_REF records, must state the threshold on one line 'Signatures required: N'"
     [ "$MIN_SIGNATURES" -ge "$required" ] ||
         die 1 "submodule layout: MIN_SIGNATURES=$MIN_SIGNATURES in $CONF is below the $required signatures KEYS.md requires in $sub at $gitlink, the commit $MAIN_REF records; raise it to at least $required"
+    pq_required=$(printf '%s\n' "$text" | awk '
+        /^PQ signatures required: *[0-9]+\.?[ \t]*$/ { n++; v = $0; sub(/^PQ signatures required: */, "", v); sub(/\.?[ \t]*$/, "", v) }
+        END { if (n == 1) print v + 0 }')
+    [ -n "$pq_required" ] ||
+        die 1 "submodule layout: KEYS.md: PQ signatures required line missing in $sub at $gitlink, the commit $MAIN_REF records; state it on one line 'PQ signatures required: N'"
+    case "$MIN_PQ_SIGNATURES" in
+        '') if [ "$PQ_THRESHOLD" -lt "$pq_required" ]; then PQ_THRESHOLD=$pq_required; fi ;;
+        *) [ "$MIN_PQ_SIGNATURES" -ge "$pq_required" ] ||
+            die 1 "submodule layout: MIN_PQ_SIGNATURES is below the KEYS.md requirement: MIN_PQ_SIGNATURES=$MIN_PQ_SIGNATURES in $CONF, but KEYS.md in $sub at $gitlink, the commit $MAIN_REF records, requires $pq_required post-quantum signatures; raise it to at least $pq_required" ;;
+    esac
 }
 
 # Makes commit $1 of the submodule present in its object store. A checkout made before main
@@ -533,8 +561,8 @@ EOF
 # Allowlist and signatures
 
 allowlist_name() {
-    [[ "$1" =~ $HANDLE_FILE_RE ]] ||
-        die 1 "$2/$1: allowlist files must be named <GitHub login>.asc"
+    [[ "$1" =~ $HANDLE_FILE_RE ]] || [[ "$1" =~ $PQ_FILE_RE ]] || [[ "$1" =~ $PQ_SIG_FILE_RE ]] ||
+        die 1 "$2/$1: allowlist files must be named <GitHub login>.asc, <GitHub login>.pq.pem or <GitHub login>.pq.pem.asc"
 }
 
 # Fingerprint of every primary key in a gpg --with-colons listing on stdin.
@@ -561,7 +589,7 @@ load_allowlist() {
     if [ -n "${RELEASE_ALLOWLIST_DIR:-}" ]; then
         where=$RELEASE_ALLOWLIST_DIR
         [ -d "$where" ] || die 2 "RELEASE_ALLOWLIST_DIR=$where is not a directory"
-        for file in "$where"/*.asc; do
+        for file in "$where"/*.asc "$where"/*.pq.pem; do
             if [ -e "$file" ]; then
                 allowlist_name "${file##*/}" "$where"
                 cp "$file" "$src/${file##*/}"
@@ -591,7 +619,7 @@ load_allowlist() {
         fi
         names=$(git -C "$repo" ls-tree --name-only "$rev" 2>/dev/null) || die 1 "$missing"
         while IFS= read -r name; do
-            case "$name" in *.asc*) ;; *) continue ;; esac
+            case "$name" in *.asc* | *.pq.pem*) ;; *) continue ;; esac
             allowlist_name "$name" "$where"
             git -C "$repo" show "$rev/$name" >"$src/$name" || die 1 "cannot read $where/$name"
         done <<EOF
@@ -607,6 +635,7 @@ EOF
     for file in "$src"/*.asc; do
         [ -e "$file" ] || continue
         name=${file##*/}
+        case "$name" in *.pq.pem.asc) continue ;; esac
         if ! grep -q -e '-----BEGIN PGP PUBLIC KEY BLOCK-----' "$file"; then
             die 1 "$where/$name is not a provisioned OpenPGP public key (placeholder?)"
         fi
@@ -630,6 +659,7 @@ EOF
     handles=$(cut -f1 "$WORK/allowlist.tsv" | LC_ALL=C sort -u | count_lines)
     [ "$THRESHOLD" -le "$handles" ] ||
         die 1 "signature threshold $THRESHOLD exceeds the $handles allowlisted maintainer(s)"
+    load_pq_allowlist "$src" "$where"
 }
 
 handle_of() {
@@ -690,6 +720,108 @@ count_sigs() {
     [ -z "$refused" ] ||
         die 1 "${sig##*/} holds a signature that is not a good one by an allowlisted maintainer key, so the file is refused: $refused"
     printf '%s\n' "$results" | awk -F'\t' '$1 == "good" { print $2 }' | LC_ALL=C sort -u
+}
+
+# ---------------------------------------------------------------------------------------------
+# Post-quantum allowlist. keys/<handle>.pq.pem holds the holder's SLH-DSA-SHA2-128s public key
+# as a SubjectPublicKeyInfo PEM, and keys/<handle>.pq.pem.asc an armored detached OpenPGP
+# signature over its exact bytes by a key in keys/<handle>.asc. The key id is the lowercase hex
+# sha256 of the DER (the base64-decoded PEM body). Only the loader reads these files so far;
+# nothing counts post-quantum signatures yet.
+
+# pq_der FILE OUT: writes the DER of the one-block PEM FILE (its lines 2 and 3) to OUT. base64
+# decodes with -d on GNU, busybox and current macOS; older macOS only accepts -D.
+pq_der() {
+    awk 'NR == 2 || NR == 3' "$1" | base64 -d >"$2" 2>/dev/null && return 0
+    awk 'NR == 2 || NR == 3' "$1" | base64 -D >"$2" 2>/dev/null
+}
+
+# pq_der_hex FILE: the bytes of FILE as lowercase hex, no spaces or newlines.
+pq_der_hex() {
+    od -An -v -tx1 "$1" | tr -d ' \n'
+}
+
+# pq_pem_check FILE: FILE is exactly one PEM block holding an SLH-DSA-SHA2-128s public key:
+# four lines (header, 64 base64 characters, 3 base64 characters and "=", footer) and a 50-byte
+# DER that starts with PQ_DER_PREFIX. Returns 1 for anything else; prints nothing.
+pq_pem_check() {
+    local file=$1 der hex
+    awk '
+        NR == 1 && $0 != "-----BEGIN PUBLIC KEY-----" { bad = 1 }
+        NR == 2 && (length($0) != 64 || $0 !~ /^[A-Za-z0-9+\/]+$/) { bad = 1 }
+        NR == 3 && (length($0) != 4 || $0 !~ /^[A-Za-z0-9+\/][A-Za-z0-9+\/][A-Za-z0-9+\/]=$/) { bad = 1 }
+        NR == 4 && $0 != "-----END PUBLIC KEY-----" { bad = 1 }
+        END { exit (bad || NR != 4) }' "$file" || return 1
+    der=${WORK:-${TMPDIR:-/tmp}}/pq-$$.der
+    pq_der "$file" "$der" || return 1
+    hex=$(pq_der_hex "$der")
+    rm -f "$der"
+    [ "${#hex}" = 100 ] || return 1
+    case "$hex" in
+        "$PQ_DER_PREFIX"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# pq_key_id FILE: lowercase hex sha256 of the DER in the PEM FILE, which pq_pem_check accepted.
+# Its output is captured, so callers pass a die on with `|| exit`.
+pq_key_id() {
+    local der=${WORK:-${TMPDIR:-/tmp}}/pq-$$.der id
+    pq_der "$1" "$der" || die 1 "cannot decode $1"
+    id=$(sha256_hex "$der") || exit
+    rm -f "$der"
+    printf '%s\n' "$id"
+}
+
+# pq_binding_check PEM SIG LABEL HANDLE: SIG holds exactly one signature over PEM, good, by an
+# allowlisted key whose handle is HANDLE, judged in the allowlist keyring by sig_blocks like
+# count_sigs. LABEL names PEM in messages. A signature by another holder's key is good in that
+# keyring but carries the other handle, so it is refused as not by HANDLE.
+pq_binding_check() {
+    local pem=$1 sig=$2 label=$3 handle=$4 status results blocks good
+    status=$(gpg --homedir "$ALLOW_GNUPGHOME" --batch --status-fd 1 --verify "$sig" "$pem" 2>/dev/null || true)
+    results=$(printf '%s\n' "$status" | sig_blocks) || die 1 "$label: binding signature does not verify"
+    blocks=$(printf '%s\n' "$results" | awk -F'\t' '$1 == "blocks" { print $2 }')
+    good=$(printf '%s\n' "$results" | awk -F'\t' '$1 == "good" { print $2 }')
+    [ "$blocks" = 1 ] || die 1 "$label: binding signature does not verify"
+    [ -n "$good" ] || die 1 "$label: binding signature does not verify"
+    [ "$good" = "$handle" ] || die 1 "$label: binding signature is not by $handle"
+}
+
+# load_pq_allowlist SRC WHERE: loads the post-quantum keys load_allowlist copied to SRC (WHERE
+# names the directory in messages) once the OpenPGP keys are in ALLOW_GNUPGHOME and
+# $WORK/allowlist.tsv. Sets PQ_ALLOW_LIST ("handle<TAB>key id<TAB>pem path", handle byte order
+# like ALLOW_LIST) and PQ_COUNT. A keys directory with no .pq.pem file leaves the list empty.
+load_pq_allowlist() {
+    local src=$1 where=$2 file name handle keyid other
+    : >"$WORK/pq-allowlist.tsv"
+    for file in "$src"/*.pq.pem.asc; do
+        [ -e "$file" ] || continue
+        name=${file##*/}
+        [ -e "${file%.asc}" ] || die 1 "$where/$name: binding signature without its public key"
+    done
+    for file in "$src"/*.pq.pem; do
+        [ -e "$file" ] || continue
+        need base64 od
+        name=${file##*/}
+        handle=${name%.pq.pem}
+        pq_pem_check "$file" || die 1 "$where/$name: not an SLH-DSA-SHA2-128s public key"
+        if ! awk -F'\t' -v h="$handle" '$1 == h { hit = 1 } END { exit !hit }' "$WORK/allowlist.tsv"; then
+            die 1 "$where/$name: no OpenPGP key $where/$handle.asc for this handle"
+        fi
+        [ -e "$file.asc" ] || die 1 "$where/$name: binding signature $name.asc missing"
+        pq_binding_check "$file" "$file.asc" "$where/$name" "$handle"
+        keyid=$(pq_key_id "$file") || exit
+        other=$(awk -F'\t' -v k="$keyid" '$2 == k { print $1 }' "$WORK/pq-allowlist.tsv")
+        [ -z "$other" ] || die 1 "$where/$name: duplicate post-quantum key for $other"
+        printf '%s\t%s\t%s\n' "$handle" "$keyid" "$file" >>"$WORK/pq-allowlist.tsv"
+        info "post-quantum key: @$handle $keyid"
+    done
+    PQ_ALLOW_LIST=$(LC_ALL=C sort -s -t $'\t' -k1,1 "$WORK/pq-allowlist.tsv")
+    PQ_COUNT=$(cut -f1 "$WORK/pq-allowlist.tsv" | count_lines)
+    info "post-quantum allowlist: $PQ_COUNT key(s), $PQ_THRESHOLD required"
+    [ "$PQ_THRESHOLD" -le "$PQ_COUNT" ] ||
+        die 1 "post-quantum signature threshold $PQ_THRESHOLD exceeds the $PQ_COUNT allowlisted post-quantum key(s)"
 }
 
 # check-tag step (3): exactly one signature on the tag, good, by an allowlisted primary key.
@@ -1526,7 +1658,7 @@ section_body() {
 
 # Renders the release body for TAG at COMMIT to stdout.
 render_notes() {
-    local body handle fpr features_cell extra path name gitlink=''
+    local body handle fpr features_cell extra path name gitlink='' pq_handle pq_keyid pq_pem
     git show "$COMMIT:$CHANGELOG_FILE" >"$WORK/notes-changelog.md" 2>/dev/null ||
         die 1 "$CHANGELOG_FILE does not exist at $COMMIT"
     body=$(section_body <"$WORK/notes-changelog.md")
@@ -1633,6 +1765,20 @@ EOF
     done <<EOF
 $ALLOW_LIST
 EOF
+    if [ -n "$PQ_ALLOW_LIST" ]; then
+        cat <<'EOF'
+
+Post-quantum release keys on `main` when these notes were written:
+
+| Holder | Algorithm | Key ID |
+|---|---|---|
+EOF
+        while IFS=$'\t' read -r pq_handle pq_keyid pq_pem; do
+            if [ -n "$pq_handle" ]; then printf '| @%s | SLH-DSA-SHA2-128s | %s |\n' "$pq_handle" "\`$pq_keyid\`"; fi
+        done <<EOF
+$PQ_ALLOW_LIST
+EOF
+    fi
     sed -e "s|@TARBALL@|$TARBALL|g" -e "s|@DIR@|$PROJECT-$TAG-$TRIPLE|g" <<'EOF'
 
 Tarball, only after the last line was `Signature and hashes verified` and the fingerprints matched:
@@ -2298,6 +2444,12 @@ init_env() {
     esac
     [ "$THRESHOLD" -ge "$MIN_SIGNATURES" ] ||
         die 2 "RELEASE_SIG_THRESHOLD=$THRESHOLD is below MIN_SIGNATURES=$MIN_SIGNATURES"
+    PQ_THRESHOLD=${RELEASE_PQ_SIG_THRESHOLD:-$PQ_THRESHOLD}
+    case "$PQ_THRESHOLD" in
+        '' | *[!0-9]*) die 2 "RELEASE_PQ_SIG_THRESHOLD must be a whole number" ;;
+    esac
+    [ "$PQ_THRESHOLD" -ge "${MIN_PQ_SIGNATURES:-0}" ] ||
+        die 2 "RELEASE_PQ_SIG_THRESHOLD=$PQ_THRESHOLD is below MIN_PQ_SIGNATURES=${MIN_PQ_SIGNATURES:-0}"
 }
 
 cleanup() {
